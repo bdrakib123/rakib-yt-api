@@ -89,7 +89,7 @@ def create_cookie_file(temp_dir: Path):
 
     source_type, source = get_cookie_source()
 
-    if source_type == "env":
+    if source_type in {"env", "env_base64"}:
         cookie_file = temp_dir / "cookies.txt"
 
         cookie_file.write_text(
@@ -318,7 +318,7 @@ def cookie_diagnostics():
     if not source_type:
         return result
 
-    if source_type == "env":
+    if source_type in {"env", "env_base64"}:
         raw = source
         result["file_exists"] = True
     else:
