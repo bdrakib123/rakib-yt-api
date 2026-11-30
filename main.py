@@ -1,7 +1,10 @@
 import os
 import shutil
+import socket
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 import yt_dlp
 from fastapi import FastAPI, HTTPException
@@ -112,8 +115,13 @@ def base_ydl_opts(temp_dir: Path) -> dict:
         # these clients allow yt-dlp to request PO tokens when required.
         "extractor_args": {
             "youtube": {
-                "player_client": ["mweb", "tv", "web_safari"]
-            }
+                "player_client": ["default", "mweb", "tv", "web_safari"]
+            },
+            # Explicitly connect the installed bgutil PO-token plugin
+            # to the provider started by start.sh in this same container.
+            "youtubepot-bgutilhttp": {
+                "base_url": ["http://127.0.0.1:4416"]
+            },
         },
 
         "retries": 3,
@@ -255,6 +263,240 @@ def health():
             "installed-but-not-forced"
         ),
     }
+
+
+# ============================================================
+# BROWSER DIAGNOSTICS (SAFE: NEVER RETURNS COOKIE VALUES)
+# ============================================================
+
+def cookie_diagnostics():
+    source_type, source = get_cookie_source()
+
+    result = {
+        "configured": bool(source_type),
+        "source": source_type or "none",
+        "file_exists": False,
+        "netscape_header_valid": False,
+        "youtube_cookie_count": 0,
+        "active_cookie_count": 0,
+        "expired_cookie_count": 0,
+        "session_cookie_count": 0,
+        "auth_cookie_names_present": [],
+        "status": "missing",
+        "note": "Cookie values are never returned by this endpoint.",
+    }
+
+    if not source_type:
+        return result
+
+    if source_type == "env":
+        raw = source
+        result["file_exists"] = True
+    else:
+        cookie_path = Path(source)
+        result["file_exists"] = cookie_path.is_file()
+        if not result["file_exists"]:
+            result["status"] = "file_missing"
+            return result
+        try:
+            raw = cookie_path.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            result["status"] = "file_unreadable"
+            return result
+
+    lines = raw.lstrip("\ufeff").splitlines()
+    first = next((line.strip() for line in lines if line.strip()), "")
+    result["netscape_header_valid"] = (
+        first in ("# Netscape HTTP Cookie File", "# HTTP Cookie File")
+    )
+
+    now = int(datetime.now(timezone.utc).timestamp())
+    auth_names = {
+        "SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID",
+        "SID", "HSID", "SSID", "__Secure-1PSID", "__Secure-3PSID",
+        "LOGIN_INFO", "VISITOR_INFO1_LIVE", "PREF",
+    }
+
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") and not line.startswith("#HttpOnly_"):
+            continue
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_"):]
+        parts = line.split("\t")
+        if len(parts) != 7:
+            continue
+        domain, _include_subdomains, _path, _secure, expiry, name, _value = parts
+        domain = domain.lower().lstrip(".")
+        if domain != "youtube.com" and not domain.endswith(".youtube.com") and domain != "google.com" and not domain.endswith(".google.com"):
+            continue
+        result["youtube_cookie_count"] += 1
+        if name in auth_names:
+            result["auth_cookie_names_present"].append(name)
+        try:
+            expires = int(expiry)
+        except ValueError:
+            expires = -1
+        if expires == 0:
+            result["session_cookie_count"] += 1
+            result["active_cookie_count"] += 1
+        elif expires > now:
+            result["active_cookie_count"] += 1
+        elif expires > 0:
+            result["expired_cookie_count"] += 1
+
+    result["auth_cookie_names_present"] = sorted(set(result["auth_cookie_names_present"]))
+
+    if not result["netscape_header_valid"]:
+        result["status"] = "invalid_netscape_format"
+    elif result["youtube_cookie_count"] == 0:
+        result["status"] = "no_youtube_cookies"
+    elif result["active_cookie_count"] == 0:
+        result["status"] = "all_youtube_cookies_expired"
+    else:
+        result["status"] = "present_not_live_verified"
+
+    return result
+
+
+def safe_youtube_url(video_id: str) -> str:
+    video_id = (video_id or "").strip()
+    if not video_id or len(video_id) > 64 or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for ch in video_id):
+        raise HTTPException(status_code=400, detail="Invalid YouTube video ID.")
+    return f"https://www.youtube.com/watch?v={video_id}"
+
+
+def run_youtube_probe(url: str, temp_dir: Path, use_cookies: bool):
+    opts = info_ydl_opts(temp_dir)
+    if not use_cookies:
+        opts.pop("cookiefile", None)
+
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+
+    formats = info.get("formats") or []
+    video_formats = [
+        item for item in formats
+        if item.get("vcodec") not in (None, "none")
+        and item.get("height")
+        and item.get("ext") != "mhtml"
+    ]
+    audio_formats = [
+        item for item in formats
+        if item.get("acodec") not in (None, "none")
+        and item.get("ext") != "mhtml"
+    ]
+
+    return {
+        "success": True,
+        "title": info.get("title"),
+        "format_count": len(formats),
+        "video_format_count": len(video_formats),
+        "audio_format_count": len(audio_formats),
+        "max_height": max((item.get("height", 0) for item in video_formats), default=0),
+        "available_heights": sorted(set(item.get("height") for item in video_formats if item.get("height"))),
+        "has_audio": bool(audio_formats),
+        "extractor": info.get("extractor"),
+    }
+
+
+@app.get("/diagnostics")
+def diagnostics():
+    node_ok = shutil.which("node") is not None
+    ffmpeg_ok = shutil.which("ffmpeg") is not None
+    pot_ok = False
+    try:
+        with socket.create_connection(("127.0.0.1", 4416), timeout=1):
+            pot_ok = True
+    except OSError:
+        pass
+
+    try:
+        ytdlp_version = yt_dlp.version.__version__
+    except Exception:
+        ytdlp_version = "unknown"
+
+    return {
+        "status": "online",
+        "service": "YouTube downloader diagnostics",
+        "api_version": app.version,
+        "yt_dlp_version": ytdlp_version,
+        "node_runtime": node_ok,
+        "ffmpeg": ffmpeg_ok,
+        "bgutil_pot_provider_port_4416": pot_ok,
+        "cookies": cookie_diagnostics(),
+        "checks": {
+            "node_required_for_js_challenge": node_ok,
+            "ffmpeg_required_for_merge_and_mp3": ffmpeg_ok,
+            "pot_provider_running": pot_ok,
+        },
+    }
+
+
+@app.get("/diagnostics/cookies")
+def diagnostics_cookies():
+    return cookie_diagnostics()
+
+
+@app.get("/diagnostics/youtube")
+def diagnostics_youtube(video_id: str, compare: bool = False):
+    url = safe_youtube_url(video_id)
+    temp_dir = Path(tempfile.mkdtemp(prefix="vach_probe_"))
+    cookie_state = cookie_diagnostics()
+
+    try:
+        result = {
+            "video_id": video_id,
+            "url": url,
+            "cookie_file": cookie_state,
+            "configured_cookie_test": None,
+            "without_cookie_test": None,
+            "cookie_assessment": "not_tested",
+        }
+
+        configured = bool(get_cookie_source()[0])
+        try:
+            result["configured_cookie_test"] = run_youtube_probe(
+                url, temp_dir, use_cookies=configured
+            )
+        except Exception as exc:
+            result["configured_cookie_test"] = {
+                "success": False,
+                "error": str(exc)[:1200],
+            }
+
+        if compare and configured:
+            try:
+                result["without_cookie_test"] = run_youtube_probe(
+                    url, temp_dir, use_cookies=False
+                )
+            except Exception as exc:
+                result["without_cookie_test"] = {
+                    "success": False,
+                    "error": str(exc)[:1200],
+                }
+
+            with_cookies = result["configured_cookie_test"]["success"]
+            without_cookies = result["without_cookie_test"]["success"]
+            if with_cookies and not without_cookies:
+                result["cookie_assessment"] = "cookies_appear_required_for_this_video"
+            elif with_cookies and without_cookies:
+                result["cookie_assessment"] = "cookies_not_required_for_this_video"
+            elif not with_cookies:
+                result["cookie_assessment"] = "cookie_test_failed_check_error_and_server_ip"
+        elif configured:
+            result["cookie_assessment"] = "configured_cookie_test_only_use_compare_1_for_comparison"
+        else:
+            result["cookie_assessment"] = "no_cookie_configured_tested_without_cookies"
+
+        result["important"] = (
+            "A successful metadata probe confirms extraction and available formats, "
+            "not that every media URL will download. Cookie expiry timestamps are "
+            "checked, but account-session validity is only inferred by the live probe."
+        )
+        return result
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 # ============================================================
