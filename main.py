@@ -539,11 +539,16 @@ def diagnostics_download(
             "outtmpl": output_template,
             "restrictfilenames": True,
             "noplaylist": True,
-            # Keep the browser test small while still performing a real media
-            # download, FFmpeg merge and/or audio extraction.
+            # Keep the browser test bounded and avoid parallel fragment bursts
+            # on small Render instances.
             "download_ranges": yt_dlp.utils.download_range_func(None, [(0, 8)]),
             "force_keyframes_at_cuts": True,
             "overwrites": True,
+            "concurrent_fragment_downloads": 1,
+            "retries": 1,
+            "fragment_retries": 2,
+            "socket_timeout": 20,
+            "continuedl": False,
         })
 
         if mode == "audio":
@@ -557,7 +562,19 @@ def diagnostics_download(
             })
         else:
             selected_quality = quality[:-1] if quality.endswith("p") else quality
-            opts["format"] = build_video_format(selected_quality)
+            # Prefer a single progressive stream first. This avoids an
+            # unnecessary FFmpeg merge for common 360p/480p downloads and
+            # reduces memory/CPU pressure on small Render instances.
+            if selected_quality.isdigit():
+                h = int(selected_quality)
+                opts["format"] = (
+                    f"best[height<={h}][ext=mp4]/"
+                    f"best[height<={h}]/"
+                    f"bestvideo[height<={h}]+bestaudio/"
+                    f"bestvideo*+bestaudio/best*"
+                )
+            else:
+                opts["format"] = "best[ext=mp4]/best/bestvideo*+bestaudio"
             opts["merge_output_format"] = "mp4"
 
         with yt_dlp.YoutubeDL(opts) as ydl:
