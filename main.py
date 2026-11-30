@@ -9,7 +9,8 @@ from urllib.parse import urlparse
 import yt_dlp
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
+from starlette.background import BackgroundTask
 from pydantic import BaseModel, HttpUrl
 
 
@@ -499,6 +500,140 @@ def diagnostics_youtube(video_id: str, compare: bool = False):
         return result
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+# ============================================================
+# REAL DOWNLOAD DIAGNOSTICS (BROWSER-ACCESSIBLE)
+# ============================================================
+
+@app.get("/diagnostics/download")
+def diagnostics_download(
+    video_id: str,
+    mode: str = "video",
+    quality: str = "360",
+):
+    """
+    Download a short real media sample to verify cookies, media URLs,
+    FFmpeg merging/audio extraction and the final file response.
+    The endpoint accepts only a YouTube video ID, never an arbitrary URL.
+    """
+    url = safe_youtube_url(video_id)
+    mode = (mode or "video").lower().strip()
+    quality = (quality or "360").lower().strip()
+
+    if mode not in {"video", "audio"}:
+        raise HTTPException(status_code=400, detail="mode must be video or audio.")
+
+    if quality not in {"360", "360p", "720", "720p", "1080", "1080p", "best"}:
+        raise HTTPException(
+            status_code=400,
+            detail="quality must be 360, 720, 1080 or best."
+        )
+
+    temp_dir = Path(tempfile.mkdtemp(prefix="vach_download_probe_"))
+    output_template = str(temp_dir / "diagnostic_sample.%(ext)s")
+
+    try:
+        opts = download_ydl_opts(temp_dir)
+        opts.update({
+            "outtmpl": output_template,
+            "restrictfilenames": True,
+            "noplaylist": True,
+            # Keep the browser test small while still performing a real media
+            # download, FFmpeg merge and/or audio extraction.
+            "download_ranges": yt_dlp.utils.download_range_func(None, [(0, 8)]),
+            "force_keyframes_at_cuts": True,
+            "overwrites": True,
+        })
+
+        if mode == "audio":
+            opts.update({
+                "format": "bestaudio/best/best*",
+                "postprocessors": [{
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "192",
+                }],
+            })
+        else:
+            selected_quality = quality[:-1] if quality.endswith("p") else quality
+            opts["format"] = build_video_format(selected_quality)
+            opts["merge_output_format"] = "mp4"
+
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+
+        if mode == "audio":
+            candidates = [
+                p for p in temp_dir.glob("*.mp3")
+                if p.is_file() and p.stat().st_size > 0
+            ]
+            media_type = "audio/mpeg"
+            extension = "mp3"
+        else:
+            candidates = [
+                p for p in temp_dir.glob("*.mp4")
+                if p.is_file() and p.stat().st_size > 0
+            ]
+            media_type = "video/mp4"
+            extension = "mp4"
+
+        if not candidates:
+            candidates = [
+                p for p in temp_dir.iterdir()
+                if p.is_file()
+                and p.suffix.lower() == f".{extension}"
+                and p.stat().st_size > 0
+            ]
+
+        if not candidates:
+            raise RuntimeError(
+                f"yt-dlp completed but no non-empty {extension.upper()} sample was created. "
+                "Check FFmpeg, format selection and server logs."
+            )
+
+        file_path = max(candidates, key=lambda p: p.stat().st_mtime)
+        size_bytes = file_path.stat().st_size
+        safe_title = (info.get("title") or "YouTube diagnostic sample")[:150]
+
+        return FileResponse(
+            path=str(file_path),
+            media_type=media_type,
+            filename=f"diagnostic_{video_id}_{mode}.{extension}",
+            headers={
+                "X-Diagnostics-Status": "success",
+                "X-Diagnostics-Video-ID": video_id,
+                "X-Diagnostics-Mode": mode,
+                "X-Diagnostics-Quality": quality if mode == "video" else "audio-192kbps",
+                "X-Diagnostics-Sample-Seconds": "8",
+                "X-Diagnostics-File-Size": str(size_bytes),
+                "X-Diagnostics-Title": safe_title,
+            },
+            background=BackgroundTask(shutil.rmtree, temp_dir, ignore_errors=True),
+        )
+
+    except HTTPException:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise
+    except Exception as exc:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        return JSONResponse(
+            status_code=400,
+            content={
+                "success": False,
+                "video_id": video_id,
+                "mode": mode,
+                "quality": quality,
+                "stage": "real_media_download",
+                "error": str(exc)[:1800],
+                "checks": {
+                    "cookie_file_configured": bool(get_cookie_source()[0]),
+                    "ffmpeg_available": shutil.which("ffmpeg") is not None,
+                    "node_available": shutil.which("node") is not None,
+                },
+                "note": "This endpoint downloads only an 8-second diagnostic sample; cookie values are never returned.",
+            },
+        )
 
 
 # ============================================================
