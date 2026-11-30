@@ -15,7 +15,7 @@ from pydantic import BaseModel, HttpUrl
 
 app = FastAPI(
     title="VaCh yt-dlp + FFmpeg API",
-    version="2.5.0",
+    version="2.6.0",
 )
 
 
@@ -243,13 +243,13 @@ def health():
     return {
         "status": "online",
         "service": "yt-dlp + FFmpeg API",
-        "version": "2.5.0",
+        "version": "2.6.0",
 
         "youtube_js_runtime": "node",
         "youtube_ejs": True,
 
-        "youtube_client_mode": "yt-dlp-default",
-        "youtube_po_token_forced": False,
+        "youtube_client_mode": "default,mweb,tv,web_safari",
+        "youtube_po_token_forced": True,
 
         "youtube_cookies": bool(
             source_type
@@ -260,7 +260,7 @@ def health():
         ),
 
         "bgutil_plugin": (
-            "installed-but-not-forced"
+            "configured-local-http-provider"
         ),
     }
 
