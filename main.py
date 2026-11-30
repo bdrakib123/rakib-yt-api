@@ -525,6 +525,7 @@ def diagnostics_download(
     video_id: str,
     mode: str = "video",
     quality: str = "360",
+    use_cookies: bool = True,
 ):
     """
     Download a short real media sample to verify cookies, media URLs,
@@ -549,6 +550,8 @@ def diagnostics_download(
 
     try:
         opts = download_ydl_opts(temp_dir)
+        if not use_cookies:
+            opts.pop("cookiefile", None)
         opts.update({
             "outtmpl": output_template,
             "restrictfilenames": True,
@@ -660,6 +663,7 @@ def diagnostics_download(
                 "error": str(exc)[:1800],
                 "checks": {
                     "cookie_file_configured": bool(get_cookie_source()[0]),
+                    "cookies_used_for_test": use_cookies and bool(get_cookie_source()[0]),
                     "ffmpeg_available": shutil.which("ffmpeg") is not None,
                     "node_available": shutil.which("node") is not None,
                 },
