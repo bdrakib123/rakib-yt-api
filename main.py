@@ -526,6 +526,7 @@ def diagnostics_download(
     mode: str = "video",
     quality: str = "360",
     use_cookies: bool = True,
+    player_client: str = "",
 ):
     """
     Download a short real media sample to verify cookies, media URLs,
@@ -538,6 +539,11 @@ def diagnostics_download(
 
     if mode not in {"video", "audio"}:
         raise HTTPException(status_code=400, detail="mode must be video or audio.")
+
+    allowed_clients = {"default", "mweb", "tv", "web_safari"}
+    selected_clients = [item.strip() for item in player_client.split(",") if item.strip()]
+    if selected_clients and (len(set(selected_clients)) != len(selected_clients) or not set(selected_clients).issubset(allowed_clients)):
+        raise HTTPException(status_code=400, detail="player_client may contain default,mweb,tv,web_safari only.")
 
     if quality not in {"360", "360p", "720", "720p", "1080", "1080p", "best"}:
         raise HTTPException(
@@ -552,6 +558,8 @@ def diagnostics_download(
         opts = download_ydl_opts(temp_dir)
         if not use_cookies:
             opts.pop("cookiefile", None)
+        if selected_clients:
+            opts.setdefault("extractor_args", {}).setdefault("youtube", {})["player_client"] = selected_clients
         opts.update({
             "outtmpl": output_template,
             "restrictfilenames": True,
@@ -664,6 +672,7 @@ def diagnostics_download(
                 "checks": {
                     "cookie_file_configured": bool(get_cookie_source()[0]),
                     "cookies_used_for_test": use_cookies and bool(get_cookie_source()[0]),
+                    "player_clients_tested": selected_clients or ["default", "mweb", "tv", "web_safari"],
                     "ffmpeg_available": shutil.which("ffmpeg") is not None,
                     "node_available": shutil.which("node") is not None,
                 },
