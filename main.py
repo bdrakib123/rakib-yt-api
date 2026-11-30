@@ -539,10 +539,11 @@ def diagnostics_download(
             "outtmpl": output_template,
             "restrictfilenames": True,
             "noplaylist": True,
-            # Keep the browser test bounded and avoid parallel fragment bursts
-            # on small Render instances.
-            "download_ranges": yt_dlp.utils.download_range_func(None, [(0, 8)]),
-            "force_keyframes_at_cuts": True,
+            # Keep the browser test short and sequential on small Render instances.
+            # Do not force keyframes: that can trigger expensive FFmpeg re-encoding.
+            # The sample may begin/end on a nearby keyframe, which is acceptable
+            # for this diagnostic endpoint.
+            "download_ranges": yt_dlp.utils.download_range_func(None, [(0, 5)]),
             "overwrites": True,
             "concurrent_fragment_downloads": 1,
             "retries": 1,
