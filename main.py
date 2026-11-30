@@ -18,7 +18,7 @@ from pydantic import BaseModel, HttpUrl
 
 app = FastAPI(
     title="VaCh yt-dlp + FFmpeg API",
-    version="2.6.0",
+    version="3.0.0",
 )
 
 
@@ -246,7 +246,7 @@ def health():
     return {
         "status": "online",
         "service": "yt-dlp + FFmpeg API",
-        "version": "2.6.0",
+        "version": "3.0.0",
 
         "youtube_js_runtime": "node",
         "youtube_ejs": True,
@@ -849,7 +849,9 @@ def download_media(request: MediaRequest):
     """
     url = str(request.url)
     quality = str(request.quality or "best").lower().strip()
-    if quality.endswith("p"):
+    if quality in {"bestp", "best-quality", "best_quality"}:
+        quality = "best"
+    if quality.endswith("p") && quality != "best":
         quality = quality[:-1]
     if quality != "best":
         if not quality.isdigit() or int(quality) <= 0:
