@@ -152,7 +152,19 @@ def info_ydl_opts(temp_dir: Path) -> dict:
 
 def download_ydl_opts(temp_dir: Path) -> dict:
 
-    return base_ydl_opts(temp_dir)
+    opts = base_ydl_opts(temp_dir)
+
+    # Keep production downloads sequential and bounded on small instances.
+    # These settings do not limit the requested media duration or quality.
+    opts.update({
+        "concurrent_fragment_downloads": 1,
+        "retries": 2,
+        "fragment_retries": 3,
+        "socket_timeout": 30,
+        "continuedl": False,
+    })
+
+    return opts
 
 
 # ============================================================
@@ -177,11 +189,13 @@ def build_video_format(quality: str) -> str:
                 "Quality must be a positive height."
             )
 
-        # Prefer separate video + audio streams at the requested height.
-        # Fall back to a combined or otherwise compatible format when needed.
+        # Prefer a progressive MP4 stream first. This avoids an FFmpeg
+        # merge when YouTube provides a combined video+audio format.
+        # Fall back to separate video/audio streams when required.
         return (
-            f"bestvideo[height<={height}]+bestaudio/"
+            f"best[height<={height}][ext=mp4]/"
             f"best[height<={height}]/"
+            f"bestvideo[height<={height}]+bestaudio/"
             f"bestvideo*+bestaudio/best*"
         )
 
@@ -623,7 +637,7 @@ def diagnostics_download(
                 "X-Diagnostics-Video-ID": video_id,
                 "X-Diagnostics-Mode": mode,
                 "X-Diagnostics-Quality": quality if mode == "video" else "audio-192kbps",
-                "X-Diagnostics-Sample-Seconds": "8",
+                "X-Diagnostics-Sample-Seconds": "5",
                 "X-Diagnostics-File-Size": str(size_bytes),
                 "X-Diagnostics-Title": safe_title,
             },
@@ -649,7 +663,7 @@ def diagnostics_download(
                     "ffmpeg_available": shutil.which("ffmpeg") is not None,
                     "node_available": shutil.which("node") is not None,
                 },
-                "note": "This endpoint downloads only an 8-second diagnostic sample; cookie values are never returned.",
+                "note": "This endpoint downloads only a 5-second diagnostic sample; cookie values are never returned.",
             },
         )
 
