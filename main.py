@@ -851,7 +851,7 @@ def download_media(request: MediaRequest):
     quality = str(request.quality or "best").lower().strip()
     if quality in {"bestp", "best-quality", "best_quality"}:
         quality = "best"
-    if quality.endswith("p") && quality != "best":
+    if quality.endswith("p"):
         quality = quality[:-1]
     if quality != "best":
         if not quality.isdigit() or int(quality) <= 0:
