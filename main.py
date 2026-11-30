@@ -1,4 +1,6 @@
 import os
+import base64
+import binascii
 import shutil
 import socket
 import tempfile
@@ -41,27 +43,39 @@ class MediaRequest(BaseModel):
 
 def get_cookie_source():
     """
-    Priority:
-    1. YOUTUBE_COOKIES environment variable
-    2. Local cookie.txt
-    3. No cookies
+    Cookie priority:
+    1. YOUTUBE_COOKIES_BASE64 (base64-encoded Netscape cookie file)
+    2. YOUTUBE_COOKIES (raw Netscape cookie file contents)
+    3. YOUTUBE_COOKIE_FILE (explicit file path)
+    4. /app/cookie.txt or ./cookie.txt
     """
 
-    env_cookies = os.environ.get(
-        "YOUTUBE_COOKIES",
-        ""
-    ).strip()
+    encoded_cookies = os.environ.get("YOUTUBE_COOKIES_BASE64", "").strip()
+    if encoded_cookies:
+        try:
+            decoded = base64.b64decode(encoded_cookies, validate=True).decode("utf-8")
+        except (binascii.Error, UnicodeDecodeError) as exc:
+            raise RuntimeError("YOUTUBE_COOKIES_BASE64 must contain valid base64-encoded UTF-8 Netscape cookies.") from exc
+        if not decoded.lstrip("\ufeff").startswith(("# Netscape HTTP Cookie File", "# HTTP Cookie File")):
+            raise RuntimeError("YOUTUBE_COOKIES_BASE64 does not contain a valid Netscape cookie file.")
+        return ("env_base64", decoded)
 
+    env_cookies = os.environ.get("YOUTUBE_COOKIES", "").strip()
     if env_cookies:
+        if not env_cookies.lstrip("\ufeff").startswith(("# Netscape HTTP Cookie File", "# HTTP Cookie File")):
+            raise RuntimeError("YOUTUBE_COOKIES does not contain a valid Netscape cookie file.")
         return ("env", env_cookies)
 
-    local_cookie = Path("/app/cookie.txt")
+    configured_path = os.environ.get("YOUTUBE_COOKIE_FILE", "").strip()
+    if configured_path:
+        cookie_path = Path(configured_path).expanduser()
+        if not cookie_path.is_file():
+            raise RuntimeError("YOUTUBE_COOKIE_FILE points to a missing or unreadable file.")
+        return ("file", cookie_path)
 
-    if not local_cookie.exists():
-        local_cookie = Path("cookie.txt")
-
-    if local_cookie.exists():
-        return ("file", local_cookie)
+    for candidate in (Path("/app/cookie.txt"), Path("cookie.txt")):
+        if candidate.is_file():
+            return ("file", candidate)
 
     return (None, None)
 
