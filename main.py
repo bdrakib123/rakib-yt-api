@@ -107,6 +107,15 @@ def base_ydl_opts(temp_dir: Path) -> dict:
             "ejs": ["github"]
         },
 
+        # Use player clients that can return media formats on server IPs.
+        # The bgutil provider is installed and runs locally on port 4416;
+        # these clients allow yt-dlp to request PO tokens when required.
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["mweb", "tv", "web_safari"]
+            }
+        },
+
         "retries": 3,
         "fragment_retries": 5,
 
