@@ -159,12 +159,16 @@ def build_video_format(quality: str) -> str:
                 "Quality must be a positive height."
             )
 
+        # Prefer separate video + audio streams at the requested height.
+        # Fall back to a combined or otherwise compatible format when needed.
         return (
             f"bestvideo[height<={height}]+bestaudio/"
-            f"best[height<={height}]"
+            f"best[height<={height}]/"
+            f"bestvideo*+bestaudio/best*"
         )
 
-    return "bestvideo+bestaudio/best"
+    # bestvideo* also accepts video streams that already contain audio.
+    return "bestvideo*+bestaudio/best*"
 
 
 # ============================================================
@@ -455,7 +459,7 @@ def download_media(
             opts.update({
 
                 "format":
-                    "bestaudio/best",
+                    "bestaudio/best/best*",
 
                 "postprocessors": [
                     {
