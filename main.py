@@ -110,74 +110,48 @@ def create_cookie_file(temp_dir: Path):
 # ============================================================
 
 def base_ydl_opts(temp_dir: Path) -> dict:
-
     opts = {
         "quiet": True,
         "no_warnings": False,
-
-        # YouTube JS challenge support
-        "js_runtimes": {
-            "node": {}
-        },
-
-        # yt-dlp EJS components
-        "remote_components": {
-            "ejs": ["github"]
-        },
-
-        # Use player clients that can return media formats on server IPs.
-        # The bgutil provider is installed and runs locally on port 4416;
-        # these clients allow yt-dlp to request PO tokens when required.
+        "js_runtimes": {"node": {}},
+        "remote_components": {"ejs": ["github"]},
+        # Try one YouTube player client at a time in the download route.
+        # Mixing several clients in one extractor request can leave yt-dlp
+        # with an unusable format list on some server IPs.
         "extractor_args": {
-            "youtube": {
-                "player_client": ["default", "mweb", "tv", "web_safari"]
-            },
-            # Explicitly connect the installed bgutil PO-token plugin
-            # to the provider started by start.sh in this same container.
+            "youtube": {"player_client": ["default"]},
             "youtubepot-bgutilhttp": {
                 "base_url": ["http://127.0.0.1:4416"]
             },
         },
-
         "retries": 3,
         "fragment_retries": 5,
-
         "noplaylist": True,
-
         "nocheckcertificate": False,
+        "socket_timeout": 30,
     }
 
     cookie_file = create_cookie_file(temp_dir)
-
     if cookie_file:
         opts["cookiefile"] = str(cookie_file)
-
     return opts
 
 
 def info_ydl_opts(temp_dir: Path) -> dict:
-
     opts = base_ydl_opts(temp_dir)
-
     opts["skip_download"] = True
-
     return opts
 
 
 def download_ydl_opts(temp_dir: Path) -> dict:
-
     opts = base_ydl_opts(temp_dir)
-
-    # Keep production downloads sequential and bounded on small instances.
-    # These settings do not limit the requested media duration or quality.
     opts.update({
-        "concurrent_fragment_downloads": 1,
-        "retries": 2,
-        "fragment_retries": 3,
-        "socket_timeout": 30,
-        "continuedl": False,
+        "concurrent_fragment_downloads": 2,
+        "retries": 3,
+        "fragment_retries": 5,
+        "continuedl": True,
+        "overwrites": True,
     })
-
     return opts
 
 
@@ -867,158 +841,200 @@ def get_info(
 # ============================================================
 
 @app.post("/download")
-def download_media(
-    request: MediaRequest
-):
+def download_media(request: MediaRequest):
+    """
+    Download YouTube media using a live format inventory and a sequence of
+    independent player-client attempts. Existing /download request/response
+    contract is preserved for the Telegram bot.
+    """
+    url = str(request.url)
+    quality = str(request.quality or "best").lower().strip()
+    if quality.endswith("p"):
+        quality = quality[:-1]
+    if quality != "best":
+        if not quality.isdigit() or int(quality) <= 0:
+            raise HTTPException(status_code=400, detail="Quality must be best or a positive height such as 360/720.")
 
-    temp_dir = Path(
-        tempfile.mkdtemp(
-            prefix="vach_"
-        )
-    )
+    # Keep clients isolated: a combined multi-client request can return an
+    # inconsistent format inventory. Retry with a different client if needed.
+    client_profiles = [
+        ["default"],
+        ["android_vr"],
+        ["ios"],
+        ["tv"],
+        ["mweb"],
+        ["web_safari"],
+    ]
+    failures = []
 
-    output_template = str(
-        temp_dir /
-        "%(title).150s.%(ext)s"
-    )
+    for profile in client_profiles:
+        attempt_dir = Path(tempfile.mkdtemp(prefix="yt_download_"))
+        try:
+            opts = download_ydl_opts(attempt_dir)
+            opts["extractor_args"]["youtube"]["player_client"] = profile
+            opts["outtmpl"] = str(attempt_dir / "%(title).150B [%(id)s].%(ext)s")
+            opts["restrictfilenames"] = True
+            opts["noplaylist"] = True
 
-    try:
+            if request.audio_only:
+                opts["postprocessors"] = [{
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "192",
+                }]
 
-        opts = download_ydl_opts(
-            temp_dir
-        )
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                # Extract metadata first, then select a format that actually
+                # exists in this response instead of assuming a fixed format.
+                info = ydl.extract_info(url, download=False)
+                formats = [
+                    item for item in (info.get("formats") or [])
+                    if item.get("format_id")
+                    and item.get("ext") not in ("mhtml",)
+                    and item.get("format_note") != "storyboard"
+                ]
 
-        opts.update({
-
-            "outtmpl":
-                output_template,
-
-            "restrictfilenames":
-                True,
-        })
-
-        # ----------------------------------------------------
-        # AUDIO
-        # ----------------------------------------------------
-
-        if request.audio_only:
-
-            opts.update({
-
-                "format":
-                    "bestaudio/best/best*",
-
-                "postprocessors": [
-                    {
-                        "key":
-                            "FFmpegExtractAudio",
-
-                        "preferredcodec":
-                            "mp3",
-
-                        "preferredquality":
-                            "192",
-                    }
-                ],
-            })
-
-        # ----------------------------------------------------
-        # VIDEO
-        # ----------------------------------------------------
-
-        else:
-
-            try:
-
-                opts["format"] = (
-                    build_video_format(
-                        request.quality
+                if request.audio_only:
+                    audio_formats = [
+                        item for item in formats
+                        if item.get("acodec") not in (None, "none")
+                    ]
+                    if not audio_formats:
+                        raise RuntimeError("This player client returned no downloadable audio formats.")
+                    audio_formats.sort(
+                        key=lambda item: (
+                            item.get("abr") or 0,
+                            item.get("tbr") or 0,
+                            item.get("filesize") or item.get("filesize_approx") or 0,
+                        )
                     )
-                )
+                    selected = audio_formats[-1]
+                    opts["format"] = str(selected["format_id"])
+                else:
+                    video_formats = [
+                        item for item in formats
+                        if item.get("vcodec") not in (None, "none")
+                        and item.get("height")
+                    ]
+                    if not video_formats:
+                        raise RuntimeError("This player client returned no downloadable video formats.")
 
-            except ValueError as exc:
+                    if quality == "best":
+                        eligible = video_formats
+                    else:
+                        target = int(quality)
+                        eligible = [item for item in video_formats if int(item.get("height") or 0) <= target]
+                        if not eligible:
+                            # If the requested resolution is absent, use the
+                            # smallest available video instead of failing.
+                            eligible = [min(video_formats, key=lambda item: int(item.get("height") or 10**9))]
 
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"ERROR: {exc}",
-                ) from exc
+                    def rank(item):
+                        return (
+                            int(item.get("height") or 0),
+                            item.get("fps") or 0,
+                            item.get("tbr") or 0,
+                            item.get("filesize") or item.get("filesize_approx") or 0,
+                        )
 
-            opts[
-                "merge_output_format"
-            ] = "mp4"
+                    # Prefer progressive MP4 when available (fast, no merge).
+                    progressive_mp4 = [
+                        item for item in eligible
+                        if item.get("acodec") not in (None, "none")
+                        and item.get("ext") == "mp4"
+                    ]
+                    progressive = [
+                        item for item in eligible
+                        if item.get("acodec") not in (None, "none")
+                    ]
 
-        # ----------------------------------------------------
-        # DOWNLOAD
-        # ----------------------------------------------------
+                    if progressive_mp4 or progressive:
+                        selected = max(progressive_mp4 or progressive, key=rank)
+                        opts["format"] = str(selected["format_id"])
+                    else:
+                        # Adaptive video + audio: choose real IDs from the
+                        # same extractor response, then let FFmpeg merge.
+                        selected_video = max(eligible, key=rank)
+                        audio_formats = [
+                            item for item in formats
+                            if item.get("acodec") not in (None, "none")
+                            and item.get("vcodec") in (None, "none")
+                        ]
+                        if not audio_formats:
+                            # Some extractors mark audio on a combined format.
+                            audio_formats = [
+                                item for item in formats
+                                if item.get("acodec") not in (None, "none")
+                            ]
+                        if not audio_formats:
+                            raise RuntimeError("Video exists but no compatible audio format was returned.")
+                        selected_audio = max(
+                            audio_formats,
+                            key=lambda item: (
+                                item.get("abr") or 0,
+                                item.get("tbr") or 0,
+                                item.get("filesize") or item.get("filesize_approx") or 0,
+                            ),
+                        )
+                        if selected_video["format_id"] == selected_audio["format_id"]:
+                            opts["format"] = str(selected_video["format_id"])
+                        else:
+                            opts["format"] = f"{selected_video['format_id']}+{selected_audio['format_id']}"
+                        opts["merge_output_format"] = "mp4"
 
-        with yt_dlp.YoutubeDL(
-            opts
-        ) as ydl:
+                # Apply the selected real format to this same YoutubeDL instance
+                # and reuse extracted metadata (avoids a second extraction).
+                ydl.params["format"] = opts["format"]
+                if not request.audio_only:
+                    ydl.params["merge_output_format"] = opts.get("merge_output_format", "mp4")
+                ydl.process_ie_result(info, download=True)
 
-            info = ydl.extract_info(
-                str(request.url),
-                download=True
+            candidates = [
+                path for path in attempt_dir.iterdir()
+                if path.is_file() and path.stat().st_size > 0
+                and not path.name.endswith((".part", ".ytdl"))
+            ]
+            if request.audio_only:
+                mp3_files = [path for path in candidates if path.suffix.lower() == ".mp3"]
+                candidates = mp3_files or candidates
+            if not candidates:
+                raise RuntimeError("yt-dlp finished without creating a media file.")
+
+            file_path = max(candidates, key=lambda path: path.stat().st_size)
+            suffix = file_path.suffix.lower()
+            if request.audio_only:
+                media_type = "audio/mpeg" if suffix == ".mp3" else "application/octet-stream"
+            else:
+                media_type = {
+                    ".mp4": "video/mp4",
+                    ".webm": "video/webm",
+                    ".mkv": "video/x-matroska",
+                    ".mov": "video/quicktime",
+                }.get(suffix, "application/octet-stream")
+
+            return FileResponse(
+                path=str(file_path),
+                media_type=media_type,
+                filename=file_path.name,
+                background=BackgroundTask(shutil.rmtree, attempt_dir, ignore_errors=True),
             )
 
-            ydl.prepare_filename(
-                info
-            )
+        except Exception as exc:
+            failures.append({
+                "player_client": profile[0],
+                "error": str(exc)[:500],
+            })
+            shutil.rmtree(attempt_dir, ignore_errors=True)
+            continue
 
-        # ----------------------------------------------------
-        # FIND FILE
-        # ----------------------------------------------------
-
-        file_path = (
-            find_downloaded_file(
-                temp_dir,
-                request.audio_only
-            )
-        )
-
-        if not file_path.exists():
-
-            raise RuntimeError(
-                "Downloaded file does not exist."
-            )
-
-        # ----------------------------------------------------
-        # RESPONSE
-        # ----------------------------------------------------
-
-        if request.audio_only:
-
-            media_type = "audio/mpeg"
-
-        else:
-
-            media_type = "video/mp4"
-
-        return FileResponse(
-            path=str(file_path),
-            media_type=media_type,
-            filename=file_path.name,
-        )
-
-    except HTTPException:
-
-        shutil.rmtree(
-            temp_dir,
-            ignore_errors=True
-        )
-
-        raise
-
-    except Exception as exc:
-
-        shutil.rmtree(
-            temp_dir,
-            ignore_errors=True
-        )
-
-        raise HTTPException(
-            status_code=400,
-            detail=f"ERROR: {exc}",
-        ) from exc
+    summary = " | ".join(
+        f"{item['player_client']}: {item['error']}"
+        for item in failures
+    )
+    raise HTTPException(
+        status_code=400,
+        detail=f"All YouTube player-client attempts failed. {summary[:2200]}",
+    )
 
 
 # ============================================================
