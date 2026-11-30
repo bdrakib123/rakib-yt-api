@@ -482,8 +482,10 @@ def diagnostics_youtube(video_id: str, compare: bool = False):
                 result["cookie_assessment"] = "cookies_appear_required_for_this_video"
             elif with_cookies and without_cookies:
                 result["cookie_assessment"] = "cookies_not_required_for_this_video"
-            elif not with_cookies:
-                result["cookie_assessment"] = "cookie_test_failed_check_error_and_server_ip"
+            elif not with_cookies and without_cookies:
+                result["cookie_assessment"] = "configured_cookies_may_be_invalid_or_conflicting_no_cookie_works"
+            else:
+                result["cookie_assessment"] = "both_tests_failed_check_error_player_client_po_token_or_server_ip"
         elif configured:
             result["cookie_assessment"] = "configured_cookie_test_only_use_compare_1_for_comparison"
         else:
